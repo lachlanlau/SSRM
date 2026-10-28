@@ -1,0 +1,738 @@
+// ContentView.swift
+
+import SwiftUI
+import AppKit
+
+// which pane owns keyboard focus (drives delete routing and selection colour)
+enum LibraryPane: Hashable {
+    case sidebar
+    case detail
+}
+
+struct ContentView: View {
+    @State private var store = LibraryStore()
+
+    // layout state manager (tracks sidebar and inspector shown/hidden)
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var isInspectorPresented = false
+
+    // drives the titlebar accessory without touching AppKit during layout
+    @State private var titlebarModel = TitlebarControlsModel()
+    
+    // width source for the panel policy, kept out of the view's body dependencies
+    @State private var widthMonitor = WindowWidthMonitor()
+
+    // selection state
+    @State private var sidebarSelection: Set<SidebarItem> = []
+    @State private var selectedReferenceIDs: Set<UUID> = []
+    @State private var expandedFolderIDs: Set<UUID> = []
+
+    @FocusState private var focusedPane: LibraryPane?
+
+    // rename state manager (which sidebar row is editable, plus its draft text)
+    @State private var renamingItem: SidebarItem?
+    @State private var draftName = ""
+
+    // deletion state manager (what the confirmation dialog will act on)
+    @State private var pendingDeletion: Set<SidebarItem> = []
+    @State private var isConfirmingDeletion = false
+
+    // owned here so the toolbar and the table agree on row order
+    @State private var sortOrder = [
+        KeyPathComparator(\ReferenceRecord.sortAuthor, order: .forward),
+        KeyPathComparator(\ReferenceRecord.sortYear, order: .forward),
+        KeyPathComparator(\ReferenceRecord.sortTitle, order: .forward)
+    ]
+
+    // MARK: - Body
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar
+        } detail: {
+            detail
+        }
+        // peer of the other columns, so the titlebar inset is recomputed with them
+        .inspector(isPresented: $isInspectorPresented) {
+            inspector
+        }
+        // title and toolbar live on the window, so switching between folder and list
+        // selection never empties the titlebar
+        .navigationTitle(windowTitle)
+        .navigationSubtitle(windowSubtitle)
+        .toolbar { primaryToolbar }
+        .background { backgroundLayer }
+        // publishes the actions the File menu drives
+        .focusedSceneValue(\.libraryActions, commandActions)
+        .task { bootstrap() }
+        .onChange(of: columnVisibility) { _, visibility in
+            titlebarModel.isSidebarVisible = visibility != .detailOnly
+        }
+        .onChange(of: activeListID) { _, _ in
+            selectedReferenceIDs = []
+        }
+        .onChange(of: store.library) { _, _ in
+            store.save()
+        }
+    }
+
+    // MARK: - Sidebar (folders and lists)
+
+    private var sidebar: some View {
+        List(selection: $sidebarSelection) {
+            ForEach(store.library.folders) { folder in
+                DisclosureGroup(isExpanded: expansionBinding(for: folder.id)) {
+                    ForEach(folder.lists) { list in
+                        sidebarRow(
+                            for: .list(list.id),
+                            name: list.name,
+                            systemImage: "list.bullet"
+                        )
+                    }
+                } label: {
+                    sidebarRow(
+                        for: .folder(folder.id),
+                        name: folder.name,
+                        systemImage: "folder.fill"
+                    )
+                }
+            }
+        }
+        // native sidebar material: AppKit draws it before content appears, so row
+        // shapes and vibrancy are correct from the first frame
+        .listStyle(.sidebar)
+        // explicit focus, so rows draw blue here and grey in the table
+        .focused($focusedPane, equals: .sidebar)
+        // drops the column-owned toggle so only the titlebar one remains
+        .toolbar(removing: .sidebarToggle)
+        .navigationSplitViewColumnWidth(
+            min: TitlebarMetrics.sidebarMinimumWidth,
+            ideal: TitlebarMetrics.sidebarMinimumWidth + 24,
+            max: 360
+        )
+        .onDeleteCommand {
+            guard renamingItem == nil else { return }
+            requestDeletion(of: sidebarSelection)
+        }
+        .onChange(of: sidebarSelection) { _, selection in
+            if let renamingItem, selection != [renamingItem] {
+                commitRename()
+            }
+        }
+        .confirmationDialog(
+            "Delete \(store.describe(sidebarItems: pendingDeletion))?",
+            isPresented: $isConfirmingDeletion
+        ) {
+            Button("Delete", role: .destructive) {
+                store.delete(sidebarItems: pendingDeletion)
+                sidebarSelection.subtract(pendingDeletion)
+                pendingDeletion = []
+                focusedPane = .sidebar
+            }
+
+            Button("Cancel", role: .cancel) {
+                pendingDeletion = []
+                focusedPane = .sidebar
+            }
+        } message: {
+            Text(deletionWarning)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarRow(
+        for item: SidebarItem,
+        name: String,
+        systemImage: String
+    ) -> some View {
+        Group {
+            if renamingItem == item {
+                RenameField(
+                    text: $draftName,
+                    systemImage: systemImage,
+                    commit: commitRename,
+                    cancel: cancelRename
+                )
+            } else {
+                Label(name, systemImage: systemImage)
+                    // full-width hit area so clicks land anywhere on the row
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(.rect)
+            }
+        }
+        .tag(item)
+        // runs alongside the List's own hit testing, so it reclaims the pane on every
+        // click without breaking shift ranges or command toggles
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                handleSidebarClick(on: item)
+            }
+        )
+        .contextMenu {
+            sidebarMenu(for: item)
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarMenu(for item: SidebarItem) -> some View {
+        let targets = actionTargets(for: item)
+
+        if targets.count > 1 {
+            Button("Delete \(store.describe(sidebarItems: targets))", role: .destructive) {
+                requestDeletion(of: targets)
+            }
+        } else {
+            Button("Rename") {
+                beginRename(item)
+            }
+
+            Divider()
+
+            switch item {
+            case .folder(let id):
+                Button("New List") {
+                    expandedFolderIDs.insert(id)
+                    sidebarSelection = [.list(store.addList(to: id))]
+                }
+
+                Divider()
+
+                Button("Delete Folder", role: .destructive) {
+                    requestDeletion(of: [item])
+                }
+
+            case .list(let id):
+                Button("New Reference") {
+                    sidebarSelection = [.list(id)]
+                    selectedReferenceIDs = [store.addReference(to: id)]
+                }
+
+                Divider()
+
+                Button("Delete List", role: .destructive) {
+                    requestDeletion(of: [item])
+                }
+            }
+        }
+    }
+
+    // MARK: - Detail (reference table)
+
+    private var detail: some View {
+        Group {
+            if let activeList {
+                table(for: activeList)
+            } else if selectedListIDs.count > 1 {
+                ContentUnavailableView(
+                    "Multiple Lists Selected",
+                    systemImage: "list.bullet.rectangle",
+                    description: Text("Select a single list to view its references.")
+                )
+            } else {
+                ContentUnavailableView(
+                    "Choose a Reference List",
+                    systemImage: "list.bullet.rectangle",
+                    description: Text("Select a list from the sidebar or create a new one.")
+                )
+            }
+        }
+        // explicit focus, so rows draw blue here and the delete key reaches the table
+        .focused($focusedPane, equals: .detail)
+        // clicking an already-selected row produces no selection change, so the pane
+        // is claimed from the click itself; this is what restores focus after typing
+        // in the editor
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                focusedPane = .detail
+            }
+        )
+        .onChange(of: selectedReferenceIDs) { _, newSelection in
+            // selecting a single row opens the editor; the toolbar button governs it
+            // from then on, so it is never force-closed here
+            if newSelection.count == 1 {
+                presentInspector()
+            }
+
+            if !newSelection.isEmpty {
+                focusedPane = .detail
+            }
+        }
+    }
+
+    private func table(for list: ReferenceList) -> some View {
+        Table(
+            sortedReferences,
+            selection: $selectedReferenceIDs,
+            sortOrder: $sortOrder
+        ) {
+            TableColumn("Author", value: \.sortAuthor) { reference in
+                cell {
+                    Text(reference.authorDisplay)
+                }
+            }
+            .width(min: LayoutMetrics.authorColumnMinimum, ideal: 240)
+
+            TableColumn("Year", value: \.sortYear) { reference in
+                cell {
+                    Text(CitationFormatter.yearLabel(for: reference.id, in: list))
+                        .monospacedDigit()
+                }
+            }
+            .width(min: LayoutMetrics.yearColumnMinimum, ideal: 75, max: 90)
+
+            TableColumn("Title", value: \.sortTitle) { reference in
+                cell {
+                    Text(reference.value(for: FieldKey.title))
+                        .italic()
+                }
+            }
+            .width(min: LayoutMetrics.titleColumnMinimum, ideal: 420)
+
+            TableColumn("Website", value: \.sortContainer) { reference in
+                cell {
+                    Text(reference.value(for: FieldKey.container))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .width(min: LayoutMetrics.websiteColumnMinimum, ideal: 200)
+
+            TableColumn("URL", value: \.sortURL) { reference in
+                cell {
+                    Text(reference.value(for: FieldKey.url))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .width(min: LayoutMetrics.urlColumnMinimum, ideal: 320)
+            // entry order: sorting by this restores the order references were added
+            TableColumn("Added Order", value: \.entryIndex) { reference in
+                cell {
+                    Text("\(reference.entryIndex + 1)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .width(min: LayoutMetrics.addedColumnMinimum, ideal: 70, max: 90)
+        }
+        .tableColumnHeaders(.visible)
+        // no opaque fill of its own, so the scroll view keeps running full height
+        // beneath the titlebar
+        .scrollContentBackground(.hidden)
+        .contextMenu(forSelectionType: ReferenceRecord.ID.self) { referenceIDs in
+            if referenceIDs.isEmpty {
+                Button("New Reference") {
+                    selectedReferenceIDs = [store.addReference(to: list.id)]
+                }
+            } else {
+                // wording follows the number of selected rows
+                let isPlural = referenceIDs.count > 1
+
+                Button(isPlural ? "Copy In-Text Citations" : "Copy In-Text Citation") {
+                    copyInTextCitations(referenceIDs, from: list)
+                }
+
+                Button(isPlural ? "Copy References" : "Copy Reference") {
+                    copyReferences(referenceIDs, from: list)
+                }
+
+                Divider()
+
+                Button(
+                    isPlural ? "Delete References" : "Delete Reference",
+                    role: .destructive
+                ) {
+                    deleteReferences(referenceIDs, from: list)
+                }
+            }
+        }
+        .onDeleteCommand {
+            deleteReferences(selectedReferenceIDs, from: list)
+        }
+    }
+
+    // uniform cell metrics (one font for every column, content centred in the row)
+    private func cell<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .font(.body)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Inspector (reference editor)
+
+    private var inspector: some View {
+        Group {
+            // multi-selection is checked first, so a stale single-row binding can
+            // never win over it
+            if selectedReferenceIDs.count > 1 {
+                ContentUnavailableView(
+                    "Multiple References Selected",
+                    systemImage: "doc.on.doc",
+                    description: Text("Select one reference to edit its fields.")
+                )
+            } else if let activeList,
+                      let referenceID = inspectedReferenceID,
+                      let referenceBinding = store.referenceBinding(id: referenceID) {
+                ReferenceEditor(
+                    reference: referenceBinding,
+                    yearLabel: CitationFormatter.yearLabel(for: referenceID, in: activeList)
+                )
+            } else {
+                ContentUnavailableView(
+                    "No Reference Selected",
+                    systemImage: "doc.text",
+                    description: Text("Select one reference to edit its fields.")
+                )
+            }
+        }
+        // claims the whole column first, otherwise the material only paints the band
+        // the content happens to occupy
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // same vibrancy the sidebar list draws
+        .background(SidebarMaterial())
+        .inspectorColumnWidth(
+            min: LayoutMetrics.inspectorMinimumWidth,
+            ideal: 340,
+            max: 520
+        )
+    }
+
+    // MARK: - Toolbar and titlebar
+
+    @ToolbarContentBuilder
+    private var primaryToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                addReference()
+            } label: {
+                Image(systemName: "plus")
+            }
+            .help("New Reference")
+            .disabled(activeListID == nil)
+
+            Button {
+                toggleInspector()
+            } label: {
+                Image(systemName: "sidebar.trailing")
+            }
+            .help(isInspectorPresented ? "Hide Reference Editor" : "Show Reference Editor")
+            .disabled(activeListID == nil)
+        }
+    }
+
+    @ViewBuilder
+    private var backgroundLayer: some View {
+        // sidebar control lives in the window titlebar, anchored after the traffic
+        // lights, so it cannot drift with the split divider
+        TitlebarControlsAccessory(model: titlebarModel)
+            .frame(width: 0, height: 0)
+
+        // window floor lives on the NSWindow, so tiling is clamped by AppKit rather
+        // than by a constraint inside the hierarchy
+        WindowConfigurator(minimumSize: LayoutMetrics.minimumWindowSize)
+            .frame(width: 0, height: 0)
+
+        WindowWidthReader(monitor: widthMonitor)
+            .frame(width: 0, height: 0)
+    }
+
+    private var commandActions: LibraryCommandActions {
+        LibraryCommandActions(
+            canCreateReference: activeListID != nil,
+            newReference: addReference,
+            newList: addList,
+            newFolder: addFolder,
+            toggleInspector: toggleInspector
+        )
+    }
+
+    // MARK: - Derived state
+
+    private var selectedListIDs: [UUID] {
+        sidebarSelection.compactMap { item in
+            if case .list(let id) = item { return id }
+            return nil
+        }
+    }
+
+    // the table only opens for exactly one selected list
+    private var activeListID: UUID? {
+        selectedListIDs.count == 1 ? selectedListIDs.first : nil
+    }
+
+    private var activeList: ReferenceList? {
+        store.list(id: activeListID)
+    }
+
+    private var sortedReferences: [ReferenceRecord] {
+        activeList?.sortedReferences(using: sortOrder) ?? []
+    }
+
+    // editor applies to a single selected reference
+    private var inspectedReferenceID: UUID? {
+        selectedReferenceIDs.count == 1 ? selectedReferenceIDs.first : nil
+    }
+
+    private var windowTitle: String {
+        activeList?.name ?? "Reference Lists"
+    }
+
+    // tracks the active list's reference count, not the row selection, so it stays
+    // put while the selection changes
+    private var windowSubtitle: String {
+        guard let activeList else { return "" }
+
+        let count = activeList.references.count
+        return "\(count) reference\(count == 1 ? "" : "s")"
+    }
+
+    // warning text matches what is actually being deleted, so a list-only delete
+    // never mentions folders
+    private var deletionWarning: String {
+        let listCount = pendingDeletion.filter {
+            if case .list = $0 { return true }
+            return false
+        }.count
+
+        let folderCount = pendingDeletion.count - listCount
+
+        if folderCount > 0 {
+            return "Deleting a folder also deletes every list inside it. This cannot be undone."
+        }
+
+        return listCount == 1
+            ? "Deleting this list also deletes every reference inside it. This cannot be undone."
+            : "Deleting these lists also deletes every reference inside them. This cannot be undone."
+    }
+
+    private func expansionBinding(for folderID: UUID) -> Binding<Bool> {
+        Binding(
+            get: { expandedFolderIDs.contains(folderID) },
+            set: { isExpanded in
+                if isExpanded {
+                    expandedFolderIDs.insert(folderID)
+                } else {
+                    expandedFolderIDs.remove(folderID)
+                }
+            }
+        )
+    }
+
+    // MARK: - Actions
+
+    private func bootstrap() {
+        titlebarModel.toggleSidebar = toggleSidebar
+        titlebarModel.newList = addList
+        titlebarModel.newFolder = addFolder
+        titlebarModel.isSidebarVisible = columnVisibility != .detailOnly
+
+        // fires one turn after a resize, so panel state is never written while
+        // AppKit is laying the window out
+        widthMonitor.onWidthChange = { width in
+            relaxPanels(for: width)
+        }
+
+        // open on the first list so the table is not empty on launch
+        if sidebarSelection.isEmpty, let firstFolder = store.library.folders.first {
+            expandedFolderIDs.insert(firstFolder.id)
+
+            if let firstList = firstFolder.lists.first {
+                sidebarSelection = [.list(firstList.id)]
+            }
+        }
+
+        focusedPane = .sidebar
+    }
+
+    // split view has no built-in transition for this binding, so the caller supplies
+    // the curve
+    private func toggleSidebar() {
+        withAnimation(.snappy(duration: 0.25)) {
+            if columnVisibility == .detailOnly {
+                // closes the inspector first when the window cannot hold both
+                if !allowsBothPanels {
+                    isInspectorPresented = false
+                }
+
+                columnVisibility = .all
+            } else {
+                columnVisibility = .detailOnly
+            }
+        }
+    }
+
+    // the inspector's presentation modifier animates itself; a transaction here would
+    // only override its curve
+    private func toggleInspector() {
+        if isInspectorPresented {
+            isInspectorPresented = false
+        } else {
+            presentInspector()
+        }
+    }
+
+    // narrow windows show one side panel at a time, so the split view is never asked
+    // to fit both against a width that cannot hold them comfortably
+    private var allowsBothPanels: Bool {
+        widthMonitor.contentWidth >= LayoutMetrics.bothPanelsMinimumWidth
+    }
+
+    // collapses the sidebar first, so the editor opens into real space rather than
+    // squeezing the table
+    private func presentInspector() {
+        if !allowsBothPanels, columnVisibility != .detailOnly {
+            withAnimation(.snappy(duration: 0.25)) {
+                columnVisibility = .detailOnly
+            }
+        }
+
+        isInspectorPresented = true
+    }
+
+    // resize path: closes only, never reopens, so a tile or fullscreen transition
+    // cannot oscillate against what the user last chose
+    private func relaxPanels(for width: CGFloat) {
+        guard width > 0, width < LayoutMetrics.bothPanelsMinimumWidth else { return }
+        guard isInspectorPresented, columnVisibility != .detailOnly else { return }
+
+        // the inspector yields: the sidebar carries the titlebar controls and the
+        // list navigation
+        isInspectorPresented = false
+    }
+
+    private func addReference() {
+        guard let activeListID else { return }
+
+        selectedReferenceIDs = [store.addReference(to: activeListID)]
+        focusedPane = .detail
+    }
+
+    // new lists land in the first folder, creating one if the library is empty
+    private func addList() {
+        let folderID = store.library.folders.first?.id ?? store.addFolder()
+        expandedFolderIDs.insert(folderID)
+
+        let listID = store.addList(to: folderID)
+        sidebarSelection = [.list(listID)]
+        focusedPane = .sidebar
+    }
+
+    private func addFolder() {
+        let folderID = store.addFolder()
+        expandedFolderIDs.insert(folderID)
+        sidebarSelection = [.folder(folderID)]
+        focusedPane = .sidebar
+    }
+
+    private func deleteReferences(_ referenceIDs: Set<UUID>, from list: ReferenceList) {
+        guard !referenceIDs.isEmpty else { return }
+
+        // selection clears first, so the editor releases the record before it goes
+        selectedReferenceIDs.subtract(referenceIDs)
+        store.deleteReferences(referenceIDs, from: list.id)
+        focusedPane = .detail
+    }
+
+    private func copyReferences(_ referenceIDs: Set<UUID>, from list: ReferenceList) {
+        // copy follows the current on-screen sort order
+        let groups = sortedReferences
+            .filter { referenceIDs.contains($0.id) }
+            .map { CitationFormatter.segments(for: $0, in: list) }
+
+        Clipboard.copy(citationGroups: groups)
+    }
+
+    private func copyInTextCitations(_ referenceIDs: Set<UUID>, from list: ReferenceList) {
+        let text = sortedReferences
+            .filter { referenceIDs.contains($0.id) }
+            .map { CitationFormatter.inTextCitation(for: $0, in: list) }
+            .joined(separator: "; ")
+
+        Clipboard.copy(text)
+    }
+
+    // plain click collapses the selection to the clicked row and reclaims the pane;
+    // modifier clicks are left to the List so shift ranges and command toggles keep
+    // working
+    private func handleSidebarClick(on item: SidebarItem) {
+        // a click on the row being renamed must not steal focus from its text field
+        guard renamingItem != item else { return }
+
+        focusedPane = .sidebar
+
+        let modifiers = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard !modifiers.contains(.command), !modifiers.contains(.shift) else { return }
+
+        if sidebarSelection != [item] {
+            sidebarSelection = [item]
+        }
+    }
+
+    // right-clicking inside the selection acts on all of it, otherwise just that row
+    private func actionTargets(for item: SidebarItem) -> Set<SidebarItem> {
+        sidebarSelection.contains(item) ? sidebarSelection : [item]
+    }
+
+    private func requestDeletion(of items: Set<SidebarItem>) {
+        guard !items.isEmpty else { return }
+
+        pendingDeletion = items
+        isConfirmingDeletion = true
+    }
+
+    private func beginRename(_ item: SidebarItem) {
+        sidebarSelection = [item]
+        draftName = store.name(of: item)
+        renamingItem = item
+    }
+
+    private func commitRename() {
+        guard let item = renamingItem else { return }
+
+        store.rename(item, to: draftName)
+        renamingItem = nil
+        draftName = ""
+
+        // returns focus from the text field to the list, so delete works again
+        focusedPane = .sidebar
+    }
+
+    private func cancelRename() {
+        renamingItem = nil
+        draftName = ""
+        focusedPane = .sidebar
+    }
+}
+
+// inline editable sidebar row, focused as soon as it appears
+struct RenameField: View {
+    @Binding var text: String
+
+    let systemImage: String
+    let commit: () -> Void
+    let cancel: () -> Void
+
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .foregroundStyle(.secondary)
+
+            TextField("", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .focused($isFocused)
+                .onSubmit(commit)
+                .onExitCommand(perform: cancel)
+                .onAppear { isFocused = true }
+                .onChange(of: isFocused) { _, focused in
+                    if !focused {
+                        commit()
+                    }
+                }
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}

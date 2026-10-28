@@ -1,0 +1,123 @@
+import SwiftUI
+
+@main
+struct SidebarInspectorApp: App {
+    var body: some Scene {
+        WindowGroup {
+            // no min-size frame here: a minimum inside the hierarchy cannot be
+            // satisfied when tiling hands the window a fixed frame. The floor goes
+            // on the NSWindow, where AppKit clamps the tile instead of looping
+            ContentView()
+        }
+        .defaultSize(width: 1180, height: 720)
+        .commands {
+            LibraryCommands()
+        }
+    }
+}
+
+// MARK: - Menu commands
+
+struct LibraryCommands: Commands {
+    @FocusedValue(\.libraryActions) private var actions
+
+    var body: some Commands {
+        // replacing .newItem drops File > New Window, so Command-N is free for the
+        // app's own New Reference
+        CommandGroup(replacing: .newItem) {
+            Button("New Reference") {
+                actions?.newReference()
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(actions?.canCreateReference != true)
+
+            Button("New List") {
+                actions?.newList()
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(actions == nil)
+
+            Button("New Folder") {
+                actions?.newFolder()
+            }
+            .keyboardShortcut("n", modifiers: [.command, .option])
+            .disabled(actions == nil)
+        }
+
+        CommandGroup(after: .sidebar) {
+            Button("Show Reference Editor") {
+                actions?.toggleInspector()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(actions?.canCreateReference != true)
+        }
+    }
+}
+
+// menu bar lives outside the view, so the view publishes its actions here.
+// deliberately not Equatable: the closures capture view state, and skipping an
+// update would leave the menu calling into a stale capture
+struct LibraryCommandActions {
+    var canCreateReference: Bool
+    var newReference: () -> Void
+    var newList: () -> Void
+    var newFolder: () -> Void
+    var toggleInspector: () -> Void
+}
+
+struct LibraryCommandActionsKey: FocusedValueKey {
+    typealias Value = LibraryCommandActions
+}
+
+extension FocusedValues {
+    var libraryActions: LibraryCommandActions? {
+        get { self[LibraryCommandActionsKey.self] }
+        set { self[LibraryCommandActionsKey.self] = newValue }
+    }
+}
+
+// MARK: - Layout metrics
+
+enum LayoutMetrics {
+    static let minimumWindowHeight: CGFloat = 420
+    static let inspectorMinimumWidth: CGFloat = 260
+
+    // per-column floors, held here so the window budget and the table cannot drift
+    static let authorColumnMinimum: CGFloat = 110
+    static let yearColumnMinimum: CGFloat = 50
+    static let titleColumnMinimum: CGFloat = 120
+    static let websiteColumnMinimum: CGFloat = 110
+    static let urlColumnMinimum: CGFloat = 120
+    // entry-order column, deliberately kept out of the window budget below
+    static let addedColumnMinimum: CGFloat = 54
+    // separators, selection inset and scroller gutter
+    static let tableChromeWidth: CGFloat = 36
+
+    // hard floor for the detail pane: only the columns that must stay readable.
+    // Website and URL scroll into view, so they are left out of the window budget
+    static var detailMinimumWidth: CGFloat {
+        authorColumnMinimum
+            + yearColumnMinimum
+            + titleColumnMinimum
+            + tableChromeWidth
+    }
+
+    // every column that can be open at once has to fit, including the inspector.
+    // Excluding it let tiling hand the split view a width smaller than the sum of
+    // its own column minimums, which is the unsatisfiable state that crashes
+    static var minimumWindowWidth: CGFloat {
+        TitlebarMetrics.sidebarMinimumWidth + detailMinimumWidth + inspectorMinimumWidth
+    }
+
+    static var minimumWindowSize: CGSize {
+        CGSize(width: minimumWindowWidth, height: minimumWindowHeight)
+    }
+
+    // comfort threshold, well above the hard floor: below this the table is squeezed
+    // between both panels, so only one side panel stays open
+    static let comfortableDetailWidth: CGFloat = 520
+
+    static var bothPanelsMinimumWidth: CGFloat {
+        TitlebarMetrics.sidebarMinimumWidth + comfortableDetailWidth + inspectorMinimumWidth
+    }
+}
