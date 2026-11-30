@@ -1,6 +1,10 @@
 # Super Simple Reference Manager
 
-A Super Simple Reference Manager, because EndNote sucks.
+<p align="center">
+  <img src="images/SSRM.png" width="300"/>
+  <br/>
+  A Super Simple Reference Manager, because EndNote sucks.
+</p>
 
 # AI disclosure
 
