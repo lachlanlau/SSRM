@@ -65,6 +65,9 @@ struct ContentView: View {
         .navigationTitle(windowTitle)
         .navigationSubtitle(windowSubtitle)
         .toolbar { primaryToolbar }
+        // the toolbar's own background is the bar running across the top of the
+        // inspector; the column cannot read as full height while it paints over it
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .background { backgroundLayer }
         // publishes the actions the menu bar drives
         .focusedSceneValue(\.libraryActions, commandActions)
@@ -512,6 +515,11 @@ struct ContentView: View {
         }
         // claims the whole column, so the window background reads edge to edge
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // marks the column's split item full height, so it runs behind the titlebar
+        .background {
+            InspectorFullHeightProbe()
+                .frame(width: 0, height: 0)
+        }
         .inspectorColumnWidth(
             min: LayoutMetrics.inspectorMinimumWidth,
             ideal: 340,
