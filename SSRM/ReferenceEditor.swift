@@ -46,7 +46,7 @@ struct ReferenceEditor: View {
                 } else {
                     TitledRow(
                         title: "Author Names",
-                        caption: "Enter authors, use new line for multiple Authors."
+                        caption: "Enter authors, use new line for multiple authors."
                     ) {
                         MultilineTextField(text: $reference.names.personText)
                             .frame(minHeight: 72)

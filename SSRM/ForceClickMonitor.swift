@@ -1,5 +1,3 @@
-// ForceClickMonitor.swift
-
 import SwiftUI
 import AppKit
 
@@ -7,25 +5,41 @@ import AppKit
 @MainActor
 final class ForceClickMonitor {
     private var token: Any?
-    private var isForceClickActive = false
+    // true from stage 2 until the button is fully released
+    private var hasFired = false
 
-    var handler: (() -> Void)?
+    var onForceClick: (() -> Void)?
 
     func start() {
         guard token == nil else { return }
 
-        token = NSEvent.addLocalMonitorForEvents(matching: .pressure) { [weak self] event in
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .pressure]
+
+        token = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self else { return }
 
-                // fire once per press, on the transition into stage 2
-                if event.stage >= 2 {
-                    if !self.isForceClickActive {
-                        self.isForceClickActive = true
-                        self.handler?()
+                switch event.type {
+                case .leftMouseDown:
+                    // every press starts clean, so the flag cannot latch if a
+                    // stage 0 event goes missing
+                    self.hasFired = false
+
+                case .pressure:
+                    if event.stage >= 2 {
+                        // fire once per press, on the transition into stage 2
+                        if !self.hasFired {
+                            self.hasFired = true
+                            self.onForceClick?()
+                        }
+                    } else if event.stage == 0 {
+                        // only a full release re-arms: some trackpads dip to stage 1
+                        // mid-press, which would otherwise fire twice
+                        self.hasFired = false
                     }
-                } else {
-                    self.isForceClickActive = false
+
+                default:
+                    break
                 }
             }
 
@@ -40,6 +54,6 @@ final class ForceClickMonitor {
         }
 
         token = nil
-        isForceClickActive = false
+        hasFired = false
     }
 }

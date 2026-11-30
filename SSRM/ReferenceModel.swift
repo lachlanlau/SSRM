@@ -337,6 +337,12 @@ final class LibraryStore {
 
         return library.folders[location.folderIndex].lists[location.listIndex]
     }
+    
+    // which folder holds a list, so a new list lands beside the active one
+    func folderID(containing listID: UUID) -> UUID? {
+        guard let location = listLocation(for: listID) else { return nil }
+        return library.folders[location.folderIndex].id
+    }
 
     func reference(id referenceID: UUID) -> ReferenceRecord? {
         guard let location = referenceLocation(for: referenceID) else { return nil }

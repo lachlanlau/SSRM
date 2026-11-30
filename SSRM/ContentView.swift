@@ -39,6 +39,9 @@ struct ContentView: View {
     // deletion state manager (what the confirmation dialog will act on)
     @State private var pendingDeletion: Set<SidebarItem> = []
     @State private var isConfirmingDeletion = false
+    
+    // force click to rename (event monitor only; the target is the selected row)
+    @State private var forceClickMonitor = ForceClickMonitor()
 
     // owned here so the toolbar and the table agree on row order
     @State private var sortOrder = [
@@ -89,46 +92,57 @@ struct ContentView: View {
     // MARK: - Sidebar (folders and lists)
 
     private var sidebar: some View {
-        List(selection: $sidebarSelection) {
-            ForEach(store.library.folders) { folder in
-                DisclosureGroup(isExpanded: expansionBinding(for: folder.id)) {
-                    ForEach(folder.lists) { list in
+        VStack(spacing: 0) {
+            List(selection: $sidebarSelection) {
+                ForEach(store.library.folders) { folder in
+                    DisclosureGroup(isExpanded: expansionBinding(for: folder.id)) {
+                        ForEach(folder.lists) { list in
+                            sidebarRow(
+                                for: .list(list.id),
+                                name: list.name,
+                                systemImage: "list.bullet"
+                            )
+                        }
+                    } label: {
                         sidebarRow(
-                            for: .list(list.id),
-                            name: list.name,
-                            systemImage: "list.bullet"
+                            for: .folder(folder.id),
+                            name: folder.name,
+                            systemImage: "folder.fill"
                         )
                     }
-                } label: {
-                    sidebarRow(
-                        for: .folder(folder.id),
-                        name: folder.name,
-                        systemImage: "folder.fill"
-                    )
                 }
             }
-        }
-        // native sidebar material: AppKit draws it before content appears, so row
-        // shapes and vibrancy are correct from the first frame
-        .listStyle(.sidebar)
-        // explicit focus, so rows draw blue here and grey in the table
-        .focused($focusedPane, equals: .sidebar)
-        // drops the column-owned toggle so only the titlebar one remains
-        .toolbar(removing: .sidebarToggle)
-        .navigationSplitViewColumnWidth(
-            min: TitlebarMetrics.sidebarMinimumWidth,
-            ideal: TitlebarMetrics.sidebarMinimumWidth + 24,
-            max: 360
-        )
-        // bottom inset rather than a trailing row: the list keeps its full scroll
-        // height, so folders pass behind the bar instead of displacing it
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+            // native sidebar material: AppKit draws it before content appears, so row
+            // shapes and vibrancy are correct from the first frame
+            .listStyle(.sidebar)
+
+            // sibling rather than a safe-area inset: the list is clipped above the
+            // footer, so nothing scrolls behind it and it needs no material of its own
             RecentlyDeletedFooter(
                 count: store.library.recentlyDeleted.count,
                 isSelected: isShowingRecentlyDeleted,
                 select: showRecentlyDeleted,
                 empty: store.emptyRecentlyDeleted
             )
+        }
+        .onAppear {
+            // the closure reads state through the property wrapper's storage, which
+            // outlives any single body pass, so a one-time assignment stays current
+            forceClickMonitor.onForceClick = {
+                // the click applying the pressure has already selected the row, so
+                // the selection is the target; this is what Finder renames
+                guard renamingItem == nil,
+                      sidebarSelection.count == 1,
+                      let item = sidebarSelection.first
+                else { return }
+
+                beginRename(item)
+            }
+
+            forceClickMonitor.start()
+        }
+        .onDisappear {
+            forceClickMonitor.stop()
         }
         .onDeleteCommand {
             guard renamingItem == nil else { return }
@@ -440,8 +454,6 @@ struct ContentView: View {
         // claims the whole column first, otherwise the material only paints the band
         // the content happens to occupy
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // same vibrancy the sidebar list draws
-        .background(SidebarMaterial())
         .inspectorColumnWidth(
             min: LayoutMetrics.inspectorMinimumWidth,
             ideal: 340,
@@ -519,6 +531,25 @@ struct ContentView: View {
     private var activeList: ReferenceList? {
         store.list(id: activeListID)
     }
+    
+    // new lists land in the folder the sidebar is pointing at: a single selected
+    // folder, otherwise the folder holding the selected list
+    private var targetFolderID: UUID? {
+        let selectedFolderIDs = sidebarSelection.compactMap { item -> UUID? in
+            if case .folder(let id) = item { return id }
+            return nil
+        }
+
+        if selectedFolderIDs.count == 1 {
+            return selectedFolderIDs[0]
+        }
+
+        if let activeListID, let folderID = store.folderID(containing: activeListID) {
+            return folderID
+        }
+
+        return store.library.folders.first?.id
+    }
 
     private var sortedReferences: [ReferenceRecord] {
         activeList?.sortedReferences(using: sortOrder) ?? []
@@ -571,6 +602,11 @@ struct ContentView: View {
         Binding(
             get: { expandedFolderIDs.contains(folderID) },
             set: { isExpanded in
+                // a force click lands as an ordinary click too, and swapping the
+                // label for the field rewrites this binding: both would toggle the
+                // group out from under the rename
+                guard renamingItem != .folder(folderID) else { return }
+
                 if isExpanded {
                     expandedFolderIDs.insert(folderID)
                 } else {
@@ -680,7 +716,7 @@ struct ContentView: View {
 
     // new lists land in the first folder, creating one if the library is empty
     private func addList() {
-        let folderID = store.library.folders.first?.id ?? store.addFolder()
+        let folderID = targetFolderID ?? store.addFolder()
         expandedFolderIDs.insert(folderID)
 
         let listID = store.addList(to: folderID)
@@ -893,6 +929,11 @@ struct RenameField: View {
 
     @FocusState private var isFocused: Bool
 
+    // commit-on-focus-loss arms only once the click that created the field is over:
+    // its mouse up hands first responder to the list, which would otherwise read as
+    // the user clicking away and commit the rename on the spot
+    @State private var isArmed = false
+
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: systemImage)
@@ -903,10 +944,20 @@ struct RenameField: View {
                 .focused($isFocused)
                 .onSubmit(commit)
                 .onExitCommand(perform: cancel)
-                .onAppear { isFocused = true }
+                .task {
+                    isFocused = true
+
+                    try? await Task.sleep(for: .milliseconds(300))
+                    isArmed = true
+                }
                 .onChange(of: isFocused) { _, focused in
-                    if !focused {
+                    guard !focused else { return }
+
+                    if isArmed {
                         commit()
+                    } else {
+                        // the list grabbed first responder mid-click; take it back
+                        isFocused = true
                     }
                 }
         }

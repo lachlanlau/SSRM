@@ -45,10 +45,8 @@ struct RecentlyDeletedFooter: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        // matches the list's own vibrancy, so scrolled rows are hidden behind the bar
-        .background(SidebarMaterial())
         .contextMenu {
-            Button("Empty Recently Deleted", role: .destructive) {
+            Button("Clear Recently Deleted", role: .destructive) {
                 isConfirmingEmpty = true
             }
             .disabled(count == 0)
@@ -95,6 +93,13 @@ struct RecentlyDeletedView: View {
                 )
             } else {
                 table
+            }
+        }
+        // mirrors the reference table: a drag selection is not a tap, so the pane is
+        // claimed from the selection change that lands on mouse up
+        .onChange(of: selectedIDs) { _, newSelection in
+            if !newSelection.isEmpty {
+                focusedPane.wrappedValue = .detail
             }
         }
         .confirmationDialog(
