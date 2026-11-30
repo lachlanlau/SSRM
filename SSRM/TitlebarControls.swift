@@ -1,5 +1,3 @@
-// TitlebarControls.swift — replace whole file
-
 import SwiftUI
 import AppKit
 import Observation

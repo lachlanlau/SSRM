@@ -144,8 +144,14 @@ struct RecentlyDeletedView: View {
 
             TableColumn("Deleted From", value: \.sourceListName) { entry in
                 cell {
-                    Text(entry.sourceListName)
-                        .foregroundStyle(.secondary)
+                    if store.listExists(id: entry.sourceListID) {
+                        Text(entry.sourceListName)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        // restoring rebuilds the list, and its folder if that went too
+                        Text("\(entry.sourceListName) (deleted)")
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
             .width(min: LayoutMetrics.websiteColumnMinimum, ideal: 180)
@@ -162,12 +168,6 @@ struct RecentlyDeletedView: View {
         // no opaque fill of its own, so the scroll view keeps running full height
         // beneath the titlebar
         .scrollContentBackground(.hidden)
-        .focused(focusedPane, equals: .detail)
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                focusedPane.wrappedValue = .detail
-            }
-        )
         .contextMenu(forSelectionType: DeletedReference.ID.self) { ids in
             if !ids.isEmpty {
                 let isPlural = ids.count > 1
@@ -175,15 +175,10 @@ struct RecentlyDeletedView: View {
                 Button(isPlural ? "Restore References" : "Restore Reference") {
                     restore(ids)
                 }
-                // an entry whose source list was deleted has nowhere to go back to
-                .disabled(!store.canRestore(deletedIDs: ids))
 
                 Divider()
 
-                Button(
-                    isPlural ? "Delete Permanently" : "Delete Permanently",
-                    role: .destructive
-                ) {
+                Button("Delete Permanently", role: .destructive) {
                     requestPurge(of: ids)
                 }
             }

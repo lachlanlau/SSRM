@@ -11,7 +11,7 @@
 import SwiftUI
 import AppKit
 
-// sidebar vibrancy for views that are not inside a sidebar list (inspector column)
+// sidebar vibrancy for views that are not inside a sidebar list (inspector column and the pinned Recently Deleted footer)
 struct SidebarMaterial: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()

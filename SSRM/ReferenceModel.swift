@@ -210,7 +210,8 @@ final class LibraryStore {
     func deleteReferences(_ referenceIDs: Set<UUID>, from listID: UUID) {
         guard !referenceIDs.isEmpty, let location = listLocation(for: listID) else { return }
 
-        let list = library.folders[location.folderIndex].lists[location.listIndex]
+        let folder = library.folders[location.folderIndex]
+        let list = folder.lists[location.listIndex]
         let removed = list.references.filter { referenceIDs.contains($0.id) }
         guard !removed.isEmpty else { return }
 
@@ -225,7 +226,9 @@ final class LibraryStore {
             contentsOf: removed.map { record in
                 DeletedReference(
                     record: record,
+                    sourceFolderID: folder.id,
                     sourceListID: listID,
+                    sourceFolderName: folder.name,
                     sourceListName: list.name,
                     deletedAt: timestamp
                 )
@@ -236,22 +239,25 @@ final class LibraryStore {
     // how long a deleted reference stays restorable
     static let deletedRetentionDays = 30
 
-    // an entry whose source list has since been deleted has nowhere to go back to,
-    // so Restore stays unavailable rather than silently relocating it
-    func canRestore(deletedIDs: Set<UUID>) -> Bool {
-        library.recentlyDeleted.contains {
-            deletedIDs.contains($0.id) && listLocation(for: $0.sourceListID) != nil
-        }
+    // true while the source list is still present, so the table can flag entries
+    // whose list will be rebuilt by a restore
+    func listExists(id listID: UUID) -> Bool {
+        listLocation(for: listID) != nil
     }
 
     @discardableResult
     func restore(deletedIDs: Set<UUID>) -> [UUID] {
         guard !deletedIDs.isEmpty else { return [] }
 
+        // oldest first, so several entries from one list go back in deletion order
+        let entries = library.recentlyDeleted
+            .filter { deletedIDs.contains($0.id) }
+            .sorted { $0.deletedAt < $1.deletedAt }
+
         var restoredIDs: [UUID] = []
 
-        for entry in library.recentlyDeleted where deletedIDs.contains(entry.id) {
-            guard let location = listLocation(for: entry.sourceListID) else { continue }
+        for entry in entries {
+            let location = restoreLocation(for: entry)
 
             var record = entry.record
             // entry order is restamped when the list is read, so the stored value is
@@ -270,6 +276,41 @@ final class LibraryStore {
         library.recentlyDeleted.removeAll { movedIDs.contains($0.id) }
 
         return restoredIDs
+    }
+
+    // rebuilds whatever is missing, list and folder alike. Original identifiers are
+    // reused, so the second entry from one deleted list resolves to the list the
+    // first entry just recreated instead of building another copy
+    private func restoreLocation(
+        for entry: DeletedReference
+    ) -> (folderIndex: Int, listIndex: Int) {
+        if let existing = listLocation(for: entry.sourceListID) { return existing }
+
+        let folderIndex: Int
+
+        if let index = library.folders.firstIndex(where: { $0.id == entry.sourceFolderID }) {
+            folderIndex = index
+        } else {
+            let name = entry.sourceFolderName.trimmed
+            library.folders.append(
+                ReferenceFolder(
+                    id: entry.sourceFolderID,
+                    name: name.isEmpty ? "Restored" : name
+                )
+            )
+            folderIndex = library.folders.count - 1
+        }
+
+        let listName = entry.sourceListName.trimmed
+
+        library.folders[folderIndex].lists.append(
+            ReferenceList(
+                id: entry.sourceListID,
+                name: listName.isEmpty ? "Restored List" : listName
+            )
+        )
+
+        return (folderIndex, library.folders[folderIndex].lists.count - 1)
     }
 
     func permanentlyDelete(deletedIDs: Set<UUID>) {
@@ -383,9 +424,10 @@ struct ReferenceLibrary: Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
         folders = try container.decode([ReferenceFolder].self, forKey: .folders)
-        recentlyDeleted = try container.decodeIfPresent(
-            [DeletedReference].self,
-            forKey: .recentlyDeleted
+        // the bin is a cache of removed records, so an unreadable entry is dropped
+        // rather than allowed to throw and take the whole library down with it
+        recentlyDeleted = (
+            try? container.decodeIfPresent([DeletedReference].self, forKey: .recentlyDeleted)
         ) ?? []
     }
 
@@ -401,15 +443,19 @@ struct ReferenceLibrary: Codable, Equatable {
     )
 }
 
-// a deleted record plus where it came from, so restoring can put it back
+// a deleted record plus where it came from, so restoring can put it back. the
+// folder is recorded as well as the list: a list deleted along with its folder has
+// no surviving parent to restore into
 struct DeletedReference: Identifiable, Codable, Equatable {
     // the record's own identifier, so the bin and the lists never disagree
     var id: UUID { record.id }
 
     var record: ReferenceRecord
+    var sourceFolderID: UUID
     var sourceListID: UUID
-    // kept as text as well as by ID, so the column still reads correctly after the
-    // source list has been renamed or deleted
+    // names are kept alongside the identifiers, so the column still reads correctly
+    // after the source has been renamed, and a recreated list keeps its old name
+    var sourceFolderName: String
     var sourceListName: String
     var deletedAt: Date
 
