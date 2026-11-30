@@ -31,5 +31,5 @@ jobs:
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: YourApp-macOS
+          name: SSRM
           path: build/Build/Products/Release/SSRM.zip
