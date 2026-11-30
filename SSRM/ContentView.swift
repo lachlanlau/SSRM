@@ -1,5 +1,3 @@
-// ContentView.swift
-
 import SwiftUI
 import AppKit
 
@@ -18,7 +16,7 @@ struct ContentView: View {
 
     // drives the titlebar accessory without touching AppKit during layout
     @State private var titlebarModel = TitlebarControlsModel()
-    
+
     // width source for the panel policy, kept out of the view's body dependencies
     @State private var widthMonitor = WindowWidthMonitor()
 
@@ -26,6 +24,11 @@ struct ContentView: View {
     @State private var sidebarSelection: Set<SidebarItem> = []
     @State private var selectedReferenceIDs: Set<UUID> = []
     @State private var expandedFolderIDs: Set<UUID> = []
+
+    // recently deleted lives outside the List's selection model, so it needs its own
+    // shown/hidden flag and its own row selection
+    @State private var isShowingRecentlyDeleted = false
+    @State private var selectedDeletedIDs: Set<UUID> = []
 
     @FocusState private var focusedPane: LibraryPane?
 
@@ -62,11 +65,18 @@ struct ContentView: View {
         .navigationSubtitle(windowSubtitle)
         .toolbar { primaryToolbar }
         .background { backgroundLayer }
-        // publishes the actions the File menu drives
+        // publishes the actions the menu bar drives
         .focusedSceneValue(\.libraryActions, commandActions)
         .task { bootstrap() }
         .onChange(of: columnVisibility) { _, visibility in
             titlebarModel.isSidebarVisible = visibility != .detailOnly
+        }
+        .onChange(of: sidebarSelection) { _, selection in
+            // picking a folder or list leaves the bin; clearing the selection is how
+            // the bin is opened, so an empty set must not close it again
+            if !selection.isEmpty {
+                isShowingRecentlyDeleted = false
+            }
         }
         .onChange(of: activeListID) { _, _ in
             selectedReferenceIDs = []
@@ -110,6 +120,16 @@ struct ContentView: View {
             ideal: TitlebarMetrics.sidebarMinimumWidth + 24,
             max: 360
         )
+        // bottom inset rather than a trailing row: the list keeps its full scroll
+        // height, so folders pass behind the bar instead of displacing it
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            RecentlyDeletedFooter(
+                count: store.library.recentlyDeleted.count,
+                isSelected: isShowingRecentlyDeleted,
+                select: showRecentlyDeleted,
+                empty: store.emptyRecentlyDeleted
+            )
+        }
         .onDeleteCommand {
             guard renamingItem == nil else { return }
             requestDeletion(of: sidebarSelection)
@@ -209,6 +229,12 @@ struct ContentView: View {
 
                 Divider()
 
+                Button("Duplicate List") {
+                    duplicateList(id)
+                }
+
+                Divider()
+
                 Button("Delete List", role: .destructive) {
                     requestDeletion(of: [item])
                 }
@@ -220,7 +246,15 @@ struct ContentView: View {
 
     private var detail: some View {
         Group {
-            if let activeList {
+            // checked first: opening the bin clears the sidebar selection, so no
+            // list can be active at the same time
+            if isShowingRecentlyDeleted {
+                RecentlyDeletedView(
+                    store: store,
+                    selectedIDs: $selectedDeletedIDs,
+                    focusedPane: $focusedPane
+                )
+            } else if let activeList {
                 table(for: activeList)
             } else if selectedListIDs.count > 1 {
                 ContentUnavailableView(
@@ -288,7 +322,7 @@ struct ContentView: View {
             }
             .width(min: LayoutMetrics.titleColumnMinimum, ideal: 420)
 
-            TableColumn("Website", value: \.sortContainer) { reference in
+            TableColumn("Source", value: \.sortContainer) { reference in
                 cell {
                     Text(reference.value(for: FieldKey.container))
                         .foregroundStyle(.secondary)
@@ -303,8 +337,9 @@ struct ContentView: View {
                 }
             }
             .width(min: LayoutMetrics.urlColumnMinimum, ideal: 320)
+
             // entry order: sorting by this restores the order references were added
-            TableColumn("Added Order", value: \.entryIndex) { reference in
+            TableColumn("Added", value: \.entryIndex) { reference in
                 cell {
                     Text("\(reference.entryIndex + 1)")
                         .monospacedDigit()
@@ -322,12 +357,30 @@ struct ContentView: View {
                 Button("New Reference") {
                     selectedReferenceIDs = [store.addReference(to: list.id)]
                 }
+
+                Button("Paste") {
+                    pasteReferences()
+                }
             } else {
                 // wording follows the number of selected rows
                 let isPlural = referenceIDs.count > 1
 
-                Button(isPlural ? "Copy In-Text Citations" : "Copy In-Text Citation") {
-                    copyInTextCitations(referenceIDs, from: list)
+                // whole records, for pasting into another list
+                Button("Copy") {
+                    copyRecords(referenceIDs, from: list)
+                }
+
+                Button("Paste") {
+                    pasteReferences()
+                }
+
+                Divider()
+
+                // citation text only, matching the editor's buttons
+                if hasInTextCitation(in: referenceIDs) {
+                    Button(isPlural ? "Copy In-Text Citations" : "Copy In-Text Citation") {
+                        copyInTextCitations(referenceIDs, from: list)
+                    }
                 }
 
                 Button(isPlural ? "Copy References" : "Copy Reference") {
@@ -367,7 +420,7 @@ struct ContentView: View {
                 ContentUnavailableView(
                     "Multiple References Selected",
                     systemImage: "doc.on.doc",
-                    description: Text("Select one reference to edit its fields.")
+                    description: Text("Select a single reference to edit its details.")
                 )
             } else if let activeList,
                       let referenceID = inspectedReferenceID,
@@ -380,7 +433,7 @@ struct ContentView: View {
                 ContentUnavailableView(
                     "No Reference Selected",
                     systemImage: "doc.text",
-                    description: Text("Select one reference to edit its fields.")
+                    description: Text("Select a reference to edit its details.")
                 )
             }
         }
@@ -441,6 +494,10 @@ struct ContentView: View {
             newReference: addReference,
             newList: addList,
             newFolder: addFolder,
+            cut: routeCut,
+            copy: routeCopy,
+            paste: routePaste,
+            selectAll: routeSelectAll,
             toggleInspector: toggleInspector
         )
     }
@@ -473,12 +530,18 @@ struct ContentView: View {
     }
 
     private var windowTitle: String {
-        activeList?.name ?? "Reference Lists"
+        if isShowingRecentlyDeleted { return "Recently Deleted" }
+        return activeList?.name ?? "Reference Lists"
     }
 
     // tracks the active list's reference count, not the row selection, so it stays
     // put while the selection changes
     private var windowSubtitle: String {
+        if isShowingRecentlyDeleted {
+            let count = store.library.recentlyDeleted.count
+            return "\(count) reference\(count == 1 ? "" : "s")"
+        }
+
         guard let activeList else { return "" }
 
         let count = activeList.references.count
@@ -530,6 +593,8 @@ struct ContentView: View {
         widthMonitor.onWidthChange = { width in
             relaxPanels(for: width)
         }
+
+        store.purgeExpiredDeletedReferences()
 
         // open on the first list so the table is not empty on launch
         if sidebarSelection.isEmpty, let firstFolder = store.library.folders.first {
@@ -599,6 +664,13 @@ struct ContentView: View {
         isInspectorPresented = false
     }
 
+    private func showRecentlyDeleted() {
+        sidebarSelection = []
+        selectedReferenceIDs = []
+        isShowingRecentlyDeleted = true
+        focusedPane = .detail
+    }
+
     private func addReference() {
         guard let activeListID else { return }
 
@@ -623,10 +695,18 @@ struct ContentView: View {
         focusedPane = .sidebar
     }
 
+    private func duplicateList(_ listID: UUID) {
+        guard let newListID = store.duplicateList(id: listID) else { return }
+
+        // selects the copy, so it is immediately renameable
+        sidebarSelection = [.list(newListID)]
+        focusedPane = .sidebar
+    }
+
     private func deleteReferences(_ referenceIDs: Set<UUID>, from list: ReferenceList) {
         guard !referenceIDs.isEmpty else { return }
 
-        // selection clears first, so the editor releases the record before it goes
+        // selection clears first, so the editor releases the record before it moves
         selectedReferenceIDs.subtract(referenceIDs)
         store.deleteReferences(referenceIDs, from: list.id)
         focusedPane = .detail
@@ -641,14 +721,113 @@ struct ContentView: View {
         Clipboard.copy(citationGroups: groups)
     }
 
+    // whole records, in the current on-screen sort order, so a multi-row selection
+    // pastes in the order it was displayed
+    private func copyRecords(_ referenceIDs: Set<UUID>, from list: ReferenceList) {
+        let records = sortedReferences.filter { referenceIDs.contains($0.id) }
+        guard !records.isEmpty else { return }
+
+        let groups = records.map { CitationFormatter.segments(for: $0, in: list) }
+        Clipboard.copy(references: records, citationGroups: groups)
+    }
+
+    private func copySelectedReferences() {
+        guard let activeList else { return }
+        copyRecords(selectedReferenceIDs, from: activeList)
+    }
+
+    private func pasteReferences() {
+        guard let activeListID else { return }
+
+        // pasteboard is read at the moment of the action, so the menu item never
+        // depends on a stale snapshot of its contents
+        let records = Clipboard.pastedReferences()
+        guard !records.isEmpty else { return }
+
+        let pastedIDs = store.addReferences(records, to: activeListID)
+        guard !pastedIDs.isEmpty else { return }
+
+        selectedReferenceIDs = Set(pastedIDs)
+        focusedPane = .detail
+    }
+
     private func copyInTextCitations(_ referenceIDs: Set<UUID>, from list: ReferenceList) {
         let text = sortedReferences
             .filter { referenceIDs.contains($0.id) }
+            // types with no in-text form are skipped, so a mixed selection copies
+            // only the citations the style defines
+            .filter { ReferenceType.type(id: $0.typeID).providesInTextCitation }
             .map { CitationFormatter.inTextCitation(for: $0, in: list) }
             .joined(separator: "; ")
 
+        guard !text.isEmpty else { return }
         Clipboard.copy(text)
     }
+
+    // true when at least one selected row belongs to a type the style defines an
+    // in-text form for; images are cited manually, so a selection of only images
+    // hides the menu item
+    private func hasInTextCitation(in referenceIDs: Set<UUID>) -> Bool {
+        sortedReferences.contains {
+            referenceIDs.contains($0.id)
+                && ReferenceType.type(id: $0.typeID).providesInTextCitation
+        }
+    }
+
+    // MARK: Pasteboard routing
+
+    // the table claims the shortcuts only while it holds the keyboard and nothing is
+    // being typed into. The AppKit check is the authoritative one: a field editor is
+    // an NSTextView, so text fields keep native copy and paste even if the pane flag
+    // has not been updated yet
+    private var tableOwnsPasteboard: Bool {
+        !ResponderCommands.isEditingText
+            && focusedPane == .detail
+            && !isShowingRecentlyDeleted
+            && activeListID != nil
+    }
+
+    private func routeCopy() {
+        guard tableOwnsPasteboard, !selectedReferenceIDs.isEmpty else {
+            ResponderCommands.forward(#selector(NSText.copy(_:)))
+            return
+        }
+
+        copySelectedReferences()
+    }
+
+    private func routeCut() {
+        guard tableOwnsPasteboard, !selectedReferenceIDs.isEmpty, let activeList else {
+            ResponderCommands.forward(#selector(NSText.cut(_:)))
+            return
+        }
+
+        let targets = selectedReferenceIDs
+        copyRecords(targets, from: activeList)
+        deleteReferences(targets, from: activeList)
+    }
+
+    private func routePaste() {
+        // nothing of ours on the pasteboard means the chain should get a look, eg a
+        // table row is selected but the clipboard holds plain text
+        guard tableOwnsPasteboard, !Clipboard.pastedReferences().isEmpty else {
+            ResponderCommands.forward(#selector(NSText.paste(_:)))
+            return
+        }
+
+        pasteReferences()
+    }
+
+    private func routeSelectAll() {
+        guard tableOwnsPasteboard else {
+            ResponderCommands.forward(#selector(NSText.selectAll(_:)))
+            return
+        }
+
+        selectedReferenceIDs = Set(sortedReferences.map(\.id))
+    }
+
+    // MARK: Sidebar interaction
 
     // plain click collapses the selection to the clicked row and reclaims the pane;
     // modifier clicks are left to the List so shift ranges and command toggles keep
@@ -658,6 +837,7 @@ struct ContentView: View {
         guard renamingItem != item else { return }
 
         focusedPane = .sidebar
+        isShowingRecentlyDeleted = false
 
         let modifiers = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard !modifiers.contains(.command), !modifiers.contains(.shift) else { return }

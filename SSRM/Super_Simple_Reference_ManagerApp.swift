@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 @main
 struct SidebarInspectorApp: App {
@@ -44,12 +45,55 @@ struct LibraryCommands: Commands {
             .disabled(actions == nil)
         }
 
+        // app-owned pasteboard group, so one item owns each shortcut. Every item
+        // stays enabled and decides at click time whether to act on references or
+        // forward to the responder chain: a disabled item still swallows its key
+        // equivalent and beeps instead of letting the shortcut through.
+        // replacing this group also drops Paste and Match Style, which is what was
+        // claiming Command-Shift-V
+        CommandGroup(replacing: .pasteboard) {
+            Button("Cut") {
+                route(\.cut, fallback: #selector(NSText.cut(_:)))
+            }
+            .keyboardShortcut("x", modifiers: .command)
+
+            Button("Copy") {
+                route(\.copy, fallback: #selector(NSText.copy(_:)))
+            }
+            .keyboardShortcut("c", modifiers: .command)
+
+            Button("Paste") {
+                route(\.paste, fallback: #selector(NSText.paste(_:)))
+            }
+            .keyboardShortcut("v", modifiers: .command)
+
+            Divider()
+
+            Button("Select All") {
+                route(\.selectAll, fallback: #selector(NSText.selectAll(_:)))
+            }
+            .keyboardShortcut("a", modifiers: .command)
+        }
+
         CommandGroup(after: .sidebar) {
             Button("Show Reference Editor") {
                 actions?.toggleInspector()
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
             .disabled(actions?.canCreateReference != true)
+        }
+    }
+
+    // with no library window focused there is nothing to route to, so the original
+    // selector goes down the chain and other windows keep native editing
+    private func route(
+        _ action: KeyPath<LibraryCommandActions, () -> Void>,
+        fallback selector: Selector
+    ) {
+        if let actions {
+            actions[keyPath: action]()
+        } else {
+            ResponderCommands.forward(selector)
         }
     }
 }
@@ -62,6 +106,11 @@ struct LibraryCommandActions {
     var newReference: () -> Void
     var newList: () -> Void
     var newFolder: () -> Void
+    // pasteboard routers: each decides between the table and the responder chain
+    var cut: () -> Void
+    var copy: () -> Void
+    var paste: () -> Void
+    var selectAll: () -> Void
     var toggleInspector: () -> Void
 }
 
@@ -73,6 +122,31 @@ extension FocusedValues {
     var libraryActions: LibraryCommandActions? {
         get { self[LibraryCommandActionsKey.self] }
         set { self[LibraryCommandActionsKey.self] = newValue }
+    }
+}
+
+// MARK: - Responder chain bridge
+
+// menu actions always run on the main thread, so the isolation is asserted rather
+// than hopped: a hop would run the action after the menu event has been consumed
+enum ResponderCommands {
+    // to: nil sends down the responder chain, so a focused text view handles the
+    // command natively and nothing has to be reimplemented for text editing
+    static func forward(_ selector: Selector) {
+        MainActor.assumeIsolated {
+            NSApp.sendAction(selector, to: nil, from: nil)
+        }
+    }
+
+    // a field editor is an NSTextView, so this is true whenever a text field or
+    // text editor holds the keyboard
+    static var isEditingText: Bool {
+        MainActor.assumeIsolated {
+            guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+
+            if responder is NSTextView { return true }
+            return responder is NSTextField
+        }
     }
 }
 

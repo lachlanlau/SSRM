@@ -43,6 +43,48 @@ final class LibraryStore {
         library.folders[folderIndex].lists.append(list)
         return list.id
     }
+    
+    // deep copy: the list and every reference inside it get fresh identifiers, so
+    // the duplicate cannot collide with the original during lookups
+    @discardableResult
+    func duplicateList(id listID: UUID) -> UUID? {
+        guard let location = listLocation(for: listID) else { return nil }
+
+        var copy = library.folders[location.folderIndex].lists[location.listIndex]
+        copy.id = UUID()
+        copy.name = uniqueListName(basedOn: copy.name, in: location.folderIndex)
+        copy.references = copy.references.map { record in
+            var duplicate = record
+            duplicate.id = UUID()
+            // entry order is restamped when the list is read, so the stored value
+            // is discarded here
+            duplicate.entryIndex = 0
+            return duplicate
+        }
+
+        // sits directly after the original rather than at the end of the folder
+        library.folders[location.folderIndex]
+            .lists
+            .insert(copy, at: location.listIndex + 1)
+
+        return copy.id
+    }
+
+    // "General copy", then "General copy 2" and upward if that name is taken
+    private func uniqueListName(basedOn name: String, in folderIndex: Int) -> String {
+        let existing = Set(library.folders[folderIndex].lists.map(\.name))
+        let base = "\(name) copy"
+
+        guard existing.contains(base) else { return base }
+
+        var suffix = 2
+
+        while existing.contains("\(base) \(suffix)") {
+            suffix += 1
+        }
+
+        return "\(base) \(suffix)"
+    }
 
     // bulk delete for sidebar multi-selection
     func delete(sidebarItems items: Set<SidebarItem>) {
@@ -139,14 +181,114 @@ final class LibraryStore {
 
         return record.id
     }
+    
+    // paste target: records arrive with fresh identifiers, so pasting into the list
+    // they were copied from cannot collide with the records already there
+    @discardableResult
+    func addReferences(_ records: [ReferenceRecord], to listID: UUID) -> [UUID] {
+        guard !records.isEmpty, let location = listLocation(for: listID) else { return [] }
 
+        let copies = records.map { record in
+            var copy = record
+            copy.id = UUID()
+            // entry order is restamped when the list is read, so the incoming value
+            // is discarded here
+            copy.entryIndex = 0
+            return copy
+        }
+
+        library.folders[location.folderIndex]
+            .lists[location.listIndex]
+            .references
+            .append(contentsOf: copies)
+
+        return copies.map(\.id)
+    }
+
+    // references move to the bin instead of being dropped; folder and list deletion
+    // stays permanent, which is what the confirmation dialog promises
     func deleteReferences(_ referenceIDs: Set<UUID>, from listID: UUID) {
-        guard let location = listLocation(for: listID) else { return }
+        guard !referenceIDs.isEmpty, let location = listLocation(for: listID) else { return }
+
+        let list = library.folders[location.folderIndex].lists[location.listIndex]
+        let removed = list.references.filter { referenceIDs.contains($0.id) }
+        guard !removed.isEmpty else { return }
 
         library.folders[location.folderIndex]
             .lists[location.listIndex]
             .references
             .removeAll { referenceIDs.contains($0.id) }
+
+        let timestamp = Date()
+
+        library.recentlyDeleted.append(
+            contentsOf: removed.map { record in
+                DeletedReference(
+                    record: record,
+                    sourceListID: listID,
+                    sourceListName: list.name,
+                    deletedAt: timestamp
+                )
+            }
+        )
+    }
+    
+    // how long a deleted reference stays restorable
+    static let deletedRetentionDays = 30
+
+    // an entry whose source list has since been deleted has nowhere to go back to,
+    // so Restore stays unavailable rather than silently relocating it
+    func canRestore(deletedIDs: Set<UUID>) -> Bool {
+        library.recentlyDeleted.contains {
+            deletedIDs.contains($0.id) && listLocation(for: $0.sourceListID) != nil
+        }
+    }
+
+    @discardableResult
+    func restore(deletedIDs: Set<UUID>) -> [UUID] {
+        guard !deletedIDs.isEmpty else { return [] }
+
+        var restoredIDs: [UUID] = []
+
+        for entry in library.recentlyDeleted where deletedIDs.contains(entry.id) {
+            guard let location = listLocation(for: entry.sourceListID) else { continue }
+
+            var record = entry.record
+            // entry order is restamped when the list is read, so the stored value is
+            // discarded here
+            record.entryIndex = 0
+
+            library.folders[location.folderIndex]
+                .lists[location.listIndex]
+                .references
+                .append(record)
+
+            restoredIDs.append(record.id)
+        }
+
+        let movedIDs = Set(restoredIDs)
+        library.recentlyDeleted.removeAll { movedIDs.contains($0.id) }
+
+        return restoredIDs
+    }
+
+    func permanentlyDelete(deletedIDs: Set<UUID>) {
+        guard !deletedIDs.isEmpty else { return }
+        library.recentlyDeleted.removeAll { deletedIDs.contains($0.id) }
+    }
+
+    func emptyRecentlyDeleted() {
+        guard !library.recentlyDeleted.isEmpty else { return }
+        library.recentlyDeleted.removeAll()
+    }
+
+    // runs at launch; a no-op leaves the library value unchanged, so it cannot
+    // trigger a save on its own
+    func purgeExpiredDeletedReferences(asOf date: Date = Date()) {
+        let window = TimeInterval(Self.deletedRetentionDays) * 86_400
+        let cutoff = date.addingTimeInterval(-window)
+
+        library.recentlyDeleted.removeAll { $0.deletedAt < cutoff }
     }
 
     func list(id: UUID?) -> ReferenceList? {
@@ -221,17 +363,62 @@ enum SidebarItem: Hashable {
 
 struct ReferenceLibrary: Codable, Equatable {
     var folders: [ReferenceFolder]
+    // holding bin for deleted references, purged after the retention window
+    var recentlyDeleted: [DeletedReference] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case folders
+        case recentlyDeleted
+    }
+
+    init(folders: [ReferenceFolder], recentlyDeleted: [DeletedReference] = []) {
+        self.folders = folders
+        self.recentlyDeleted = recentlyDeleted
+    }
+
+    // explicit decode: a library saved before the bin existed has no key for it, and
+    // synthesised decoding throws on a missing key rather than using the default,
+    // which would drop the whole stored library back to the sample
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+
+        folders = try container.decode([ReferenceFolder].self, forKey: .folders)
+        recentlyDeleted = try container.decodeIfPresent(
+            [DeletedReference].self,
+            forKey: .recentlyDeleted
+        ) ?? []
+    }
 
     static let sample = ReferenceLibrary(
         folders: [
             ReferenceFolder(
                 name: "My References",
                 lists: [
-                    ReferenceList(name: "New List", references: [])
+                    ReferenceList(name: "General", references: [])
                 ]
             )
         ]
     )
+}
+
+// a deleted record plus where it came from, so restoring can put it back
+struct DeletedReference: Identifiable, Codable, Equatable {
+    // the record's own identifier, so the bin and the lists never disagree
+    var id: UUID { record.id }
+
+    var record: ReferenceRecord
+    var sourceListID: UUID
+    // kept as text as well as by ID, so the column still reads correctly after the
+    // source list has been renamed or deleted
+    var sourceListName: String
+    var deletedAt: Date
+
+    // no sibling group to derive an a/b/c suffix from once the record has left its
+    // list, so the stored year is shown as typed
+    var yearDisplay: String {
+        let year = record.value(for: FieldKey.year).trimmed
+        return year.isEmpty ? CitationFormatter.noDateLabel : year
+    }
 }
 
 struct ReferenceFolder: Identifiable, Codable, Equatable {
@@ -1083,16 +1270,53 @@ enum ReferenceDateFormatter {
 }
 
 enum Clipboard {
+    // private type, so only this app reads records back; the same write also carries
+    // RTF and plain text for everything else
+    static let referenceType = NSPasteboard.PasteboardType("au.ssrm.references")
+
     static func copy(_ text: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
     }
 
-    // writes RTF and plain text, so the italic title survives a paste
+    // citation only: writes RTF and plain text, so the italic title survives a paste
     static func copy(citationGroups groups: [[CitationSegment]]) {
         guard !groups.isEmpty else { return }
 
+        let output = richText(citationGroups: groups)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+
+        write(output, to: pasteboard)
+    }
+
+    // records plus citation text in one write, so a single copy serves both pasting
+    // into another list and pasting into a document
+    static func copy(references: [ReferenceRecord], citationGroups groups: [[CitationSegment]]) {
+        guard !references.isEmpty else { return }
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+
+        if let data = try? JSONEncoder().encode(references) {
+            pasteboard.setData(data, forType: referenceType)
+        }
+
+        write(richText(citationGroups: groups), to: pasteboard)
+    }
+
+    static func pastedReferences() -> [ReferenceRecord] {
+        guard let data = NSPasteboard.general.data(forType: referenceType),
+              let decoded = try? JSONDecoder().decode([ReferenceRecord].self, from: data)
+        else {
+            return []
+        }
+
+        return decoded
+    }
+
+    private static func richText(citationGroups groups: [[CitationSegment]]) -> NSAttributedString {
         let base = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let output = NSMutableAttributedString()
 
@@ -1104,8 +1328,11 @@ enum Clipboard {
             output.append(CitationFormatter.richText(group))
         }
 
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
+        return output
+    }
+
+    private static func write(_ output: NSAttributedString, to pasteboard: NSPasteboard) {
+        guard output.length > 0 else { return }
 
         if let rtf = output.rtf(
             from: NSRange(location: 0, length: output.length),
