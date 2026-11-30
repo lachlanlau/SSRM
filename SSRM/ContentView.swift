@@ -515,11 +515,6 @@ struct ContentView: View {
         }
         // claims the whole column, so the window background reads edge to edge
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // marks the column's split item full height, so it runs behind the titlebar
-        .background {
-            InspectorFullHeightProbe()
-                .frame(width: 0, height: 0)
-        }
         .inspectorColumnWidth(
             min: LayoutMetrics.inspectorMinimumWidth,
             ideal: 340,
