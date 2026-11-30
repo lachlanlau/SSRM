@@ -10,8 +10,6 @@ final class ForceClickMonitor {
 
     // screen point plus originating window, so the caller can hit test a row
     var onForceClick: ((NSPoint, NSWindow?) -> Void)?
-    // fires on mouse up, which is the last event of a press
-    var onPressEnded: (() -> Void)?
 
     // stage diagnostics; off by default so release builds stay quiet
     var isLoggingEnabled = false
@@ -46,7 +44,6 @@ final class ForceClickMonitor {
 
                 case .leftMouseUp:
                     self.hasFired = false
-                    self.onPressEnded?()
 
                 default:
                     break

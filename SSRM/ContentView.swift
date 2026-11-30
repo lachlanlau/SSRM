@@ -44,11 +44,6 @@ struct ContentView: View {
     @State private var forceClickMonitor = ForceClickMonitor()
     @State private var rowHitRegistry = SidebarRowHitRegistry()
 
-    // true while the press that opened the rename field is still held: its mouse up
-    // reclaims first responder for the list, so the field must not treat that as
-    // the user clicking away
-    @State private var isRenamePressActive = false
-
     // disclosure guard (expansion as it was at mouse down, plus folders whose
     // expansion is pinned while a rename runs)
     @State private var expansionAtPressStart: Set<UUID> = []
@@ -126,7 +121,8 @@ struct ContentView: View {
             // native sidebar material: AppKit draws it before content appears, so row
             // shapes and vibrancy are correct from the first frame
             .listStyle(.sidebar)
-
+            // drops the column-owned toggle so only the titlebar one remains
+            .toolbar(removing: .sidebarToggle)
             // sibling rather than a safe-area inset: the list is clipped above the
             // footer, so nothing scrolls behind it and it needs no material of its own
             RecentlyDeletedFooter(
@@ -147,21 +143,14 @@ struct ContentView: View {
                 }
 
                 // an unselected row is selected first, so the rename always acts on
-                // the row the pointer is over
+                // the row the pointer is over. focusedPane is deliberately not
+                // written here: on an unfocused sidebar that hands first responder
+                // to the list, which then competes with the field for it
                 if sidebarSelection != [item] {
                     sidebarSelection = [item]
                 }
 
-                focusedPane = .sidebar
                 beginRename(item)
-            }
-
-            forceClickMonitor.onPressEnded = {
-                // this monitor runs before the event reaches the responder chain, so
-                // the field is only told the press is over; it decides when to arm
-                // from its own focus, once that has settled
-                guard isRenamePressActive else { return }
-                isRenamePressActive = false
             }
 
             // flip to true to print stage, transition and pressure for every event
@@ -176,9 +165,12 @@ struct ContentView: View {
             requestDeletion(of: sidebarSelection)
         }
         .onChange(of: sidebarSelection) { _, selection in
-            if let renamingItem, selection != [renamingItem] {
-                commitRename()
-            }
+            guard let renamingItem, selection != [renamingItem] else { return }
+
+            // a genuine click elsewhere has already committed through the field's own
+            // dismissal, so a selection change arriving during a rename is the list
+            // applying the write it deferred until mouse up
+            sidebarSelection = [renamingItem]
         }
         .confirmationDialog(
             "Delete \(store.describe(sidebarItems: pendingDeletion))?",
@@ -205,21 +197,28 @@ struct ContentView: View {
         name: String,
         systemImage: String
     ) -> some View {
+        let isRenaming = renamingItem == item
+
         // one Label in both states: the icon keeps the sidebar's own sizing, and a
         // DisclosureGroup label is never handed a different view to host
-        Label {
-            if renamingItem == item {
-                RenameField(
-                    text: $draftName,
-                    isPressActive: isRenamePressActive,
-                    commit: commitRename
-                )
-            } else {
-                Text(name)
-                    // full-width hit area so clicks land anywhere on the row
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(.rect)
-            }
+        return Label {
+            Text(name)
+                // full-width hit area so clicks land anywhere on the row
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+                // hidden rather than removed, so the title box keeps its exact
+                // metrics and neither the icon nor the row height can move
+                .opacity(isRenaming ? 0 : 1)
+                // an overlay takes no part in the host's layout, so the field is
+                // free to be a different size without shifting anything
+                .overlay(alignment: .leading) {
+                    if isRenaming {
+                        RenameField(
+                            text: $draftName,
+                            commit: commitRename
+                        )
+                    }
+                }
         } icon: {
             Image(systemName: systemImage)
         }
@@ -929,10 +928,6 @@ struct ContentView: View {
         sidebarSelection = [item]
         draftName = store.name(of: item)
         renamingItem = item
-
-        // a force click leaves the button down, and the mouse up ending it steals
-        // first responder; a context menu rename has no press pending
-        isRenamePressActive = NSEvent.pressedMouseButtons != 0
     }
 
     private func commitRename() {
@@ -941,75 +936,9 @@ struct ContentView: View {
         store.rename(item, to: draftName)
         renamingItem = nil
         draftName = ""
-        isRenamePressActive = false
 
         // returns focus from the text field to the list, so delete works again
         focusedPane = .sidebar
-    }
-}
-
-// inline editable row title, focused as soon as it appears
-struct RenameField: View {
-    @Binding var text: String
-
-    // true while the press that opened this field is still held
-    let isPressActive: Bool
-    let commit: () -> Void
-
-    @FocusState private var isFocused: Bool
-
-    // commit-on-focus-loss arms only after the field has held focus uninterrupted
-    // once the press is over. the event monitor sees the mouse up before the list
-    // does, so arming from that event alone races the first responder steal
-    @State private var isArmed = false
-    @State private var armGeneration = 0
-
-    var body: some View {
-        // plain rather than bordered: a rounded-border field is taller than the
-        // label it replaces, and that height change reloads the row, which is what
-        // drops the disclosure group's expansion for a frame
-        TextField("", text: $text)
-            .textFieldStyle(.plain)
-            .focused($isFocused)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 1)
-            .background(Color(nsColor: .textBackgroundColor), in: .rect(cornerRadius: 4))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // Return and Escape both finish the edit
-            .onSubmit(commit)
-            .onExitCommand(perform: commit)
-            .onAppear { isFocused = true }
-            .onChange(of: isPressActive, initial: true) { _, active in
-                guard !active else { return }
-                scheduleArming()
-            }
-            .onChange(of: isFocused) { _, focused in
-                guard !focused else { return }
-
-                if isArmed {
-                    commit()
-                    return
-                }
-
-                // the list reclaimed first responder as the press ended; take it
-                // back and restart the settle, so the steal cannot arm the commit
-                isFocused = true
-                scheduleArming()
-            }
-    }
-
-    // generation-stamped, so a steal mid-settle cancels the pending arm rather than
-    // letting an earlier one land late
-    private func scheduleArming() {
-        armGeneration += 1
-        let generation = armGeneration
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(60))
-
-            guard generation == armGeneration, !isPressActive, isFocused else { return }
-            isArmed = true
-        }
     }
 }
 
