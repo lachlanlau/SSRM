@@ -1,0 +1,35 @@
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Build App
+        run: |
+          xcodebuild -project "Super Simple Reference Manager.xcodeproj" \
+            -scheme "Super Simple Reference Manager Release" \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO
+
+      - name: Zip App Bundle
+        run: |
+          cd build/Build/Products/Release
+          zip -r SSRM.zip SSRM.app
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YourApp-macOS
+          path: build/Build/Products/Release/SSRM.zip
