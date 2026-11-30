@@ -14,9 +14,6 @@ struct ContentView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var isInspectorPresented = false
 
-    // drives the titlebar accessory without touching AppKit during layout
-    @State private var titlebarModel = TitlebarControlsModel()
-
     // width source for the panel policy, kept out of the view's body dependencies
     @State private var widthMonitor = WindowWidthMonitor()
 
@@ -36,18 +33,13 @@ struct ContentView: View {
     @State private var renamingItem: SidebarItem?
     @State private var draftName = ""
 
-    // deletion state manager (what the confirmation dialog will act on)
-    @State private var pendingDeletion: Set<SidebarItem> = []
-    @State private var isConfirmingDeletion = false
-    
     // force click to rename (event monitor plus the row geometry it resolves against)
     @State private var forceClickMonitor = ForceClickMonitor()
     @State private var rowHitRegistry = SidebarRowHitRegistry()
 
-    // disclosure guard (expansion as it was at mouse down, plus folders whose
-    // expansion is pinned while a rename runs)
-    @State private var expansionAtPressStart: Set<UUID> = []
-    @State private var pinnedFolderIDs: Set<UUID> = []
+    // deletion state manager (what the confirmation dialog will act on)
+    @State private var pendingDeletion: Set<SidebarItem> = []
+    @State private var isConfirmingDeletion = false
 
     // owned here so the toolbar and the table agree on row order
     @State private var sortOrder = [
@@ -78,7 +70,14 @@ struct ContentView: View {
         .focusedSceneValue(\.libraryActions, commandActions)
         .task { bootstrap() }
         .onChange(of: columnVisibility) { _, visibility in
-            titlebarModel.isSidebarVisible = visibility != .detailOnly
+            // the native toggle writes this binding directly, so the one-panel
+            // policy lives here: on a narrow window the inspector yields, since the
+            // sidebar carries the list navigation
+            guard visibility != .detailOnly, isInspectorPresented, !allowsBothPanels else {
+                return
+            }
+
+            isInspectorPresented = false
         }
         .onChange(of: sidebarSelection) { _, selection in
             // picking a folder or list leaves the bin; clearing the selection is how
@@ -121,8 +120,7 @@ struct ContentView: View {
             // native sidebar material: AppKit draws it before content appears, so row
             // shapes and vibrancy are correct from the first frame
             .listStyle(.sidebar)
-            // drops the column-owned toggle so only the titlebar one remains
-            .toolbar(removing: .sidebarToggle)
+
             // sibling rather than a safe-area inset: the list is clipped above the
             // footer, so nothing scrolls behind it and it needs no material of its own
             RecentlyDeletedFooter(
@@ -132,8 +130,32 @@ struct ContentView: View {
                 empty: store.emptyRecentlyDeleted
             )
         }
+        .toolbar {
+            // automatic keeps these in the sidebar column's own toolbar region,
+            // trailing the native toggle rather than competing with it
+            ToolbarItemGroup(placement: .automatic) {
+                if isSidebarVisible {
+                    Button(action: addList) {
+                        Label("New List", systemImage: "plus")
+                    }
+                    .help("New List")
+
+                    Button(action: addFolder) {
+                        Label("New Folder", systemImage: "folder.badge.plus")
+                    }
+                    .help("New Folder")
+                }
+            }
+        }
+        // explicit focus, so rows draw blue here and grey in the table
+        .focused($focusedPane, equals: .sidebar)
+        .navigationSplitViewColumnWidth(
+            min: SidebarMetrics.minimumWidth,
+            ideal: SidebarMetrics.idealWidth,
+            max: SidebarMetrics.maximumWidth
+        )
         .onAppear {
-            // the closures read state through the property wrappers' storage, which
+            // the closure reads state through the property wrappers' storage, which
             // outlives any single body pass, so a one-time assignment stays current
             forceClickMonitor.onForceClick = { screenPoint, window in
                 // a force click during a rename does nothing
@@ -320,6 +342,9 @@ struct ContentView: View {
         }
         // explicit focus, so rows draw blue here and the delete key reaches the table
         .focused($focusedPane, equals: .detail)
+        // the detail column publishes a sidebar toggle of its own, which is the one
+        // that otherwise appears beside the inspector button
+        .toolbar(removing: .sidebarToggle)
         // clicking an already-selected row produces no selection change, so the pane
         // is claimed from the click itself; this is what restores focus after typing
         // in the editor
@@ -485,8 +510,7 @@ struct ContentView: View {
                 )
             }
         }
-        // claims the whole column first, otherwise the material only paints the band
-        // the content happens to occupy
+        // claims the whole column, so the window background reads edge to edge
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .inspectorColumnWidth(
             min: LayoutMetrics.inspectorMinimumWidth,
@@ -495,7 +519,7 @@ struct ContentView: View {
         )
     }
 
-    // MARK: - Toolbar and titlebar
+    // MARK: - Toolbar and window
 
     @ToolbarContentBuilder
     private var primaryToolbar: some ToolbarContent {
@@ -513,18 +537,14 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "sidebar.trailing")
             }
+            // never gated: showing or hiding a column does not need a list, and the
+            // column itself renders a placeholder when nothing is selected
             .help(isInspectorPresented ? "Hide Reference Editor" : "Show Reference Editor")
-            .disabled(activeListID == nil)
         }
     }
 
     @ViewBuilder
     private var backgroundLayer: some View {
-        // sidebar control lives in the window titlebar, anchored after the traffic
-        // lights, so it cannot drift with the split divider
-        TitlebarControlsAccessory(model: titlebarModel)
-            .frame(width: 0, height: 0)
-
         // window floor lives on the NSWindow, so tiling is clamped by AppKit rather
         // than by a constraint inside the hierarchy
         WindowConfigurator(minimumSize: LayoutMetrics.minimumWindowSize)
@@ -549,6 +569,13 @@ struct ContentView: View {
     }
 
     // MARK: - Derived state
+    
+    // sidebar toolbar items are gated on this rather than on SwiftUI's own
+    // behaviour: it drops a column's items only once that column is narrow enough
+    // internally, which is a private threshold and not the collapse itself
+    private var isSidebarVisible: Bool {
+        columnVisibility != .detailOnly
+    }
 
     private var selectedListIDs: [UUID] {
         sidebarSelection.compactMap { item in
@@ -565,7 +592,7 @@ struct ContentView: View {
     private var activeList: ReferenceList? {
         store.list(id: activeListID)
     }
-    
+
     // new lists land in the folder the sidebar is pointing at: a single selected
     // folder, otherwise the folder holding the selected list
     private var targetFolderID: UUID? {
@@ -648,11 +675,6 @@ struct ContentView: View {
     // MARK: - Actions
 
     private func bootstrap() {
-        titlebarModel.toggleSidebar = toggleSidebar
-        titlebarModel.newList = addList
-        titlebarModel.newFolder = addFolder
-        titlebarModel.isSidebarVisible = columnVisibility != .detailOnly
-
         // fires one turn after a resize, so panel state is never written while
         // AppKit is laying the window out
         widthMonitor.onWidthChange = { width in
@@ -671,23 +693,6 @@ struct ContentView: View {
         }
 
         focusedPane = .sidebar
-    }
-
-    // split view has no built-in transition for this binding, so the caller supplies
-    // the curve
-    private func toggleSidebar() {
-        withAnimation(.snappy(duration: 0.25)) {
-            if columnVisibility == .detailOnly {
-                // closes the inspector first when the window cannot hold both
-                if !allowsBothPanels {
-                    isInspectorPresented = false
-                }
-
-                columnVisibility = .all
-            } else {
-                columnVisibility = .detailOnly
-            }
-        }
     }
 
     // the inspector's presentation modifier animates itself; a transaction here would
@@ -724,8 +729,7 @@ struct ContentView: View {
         guard width > 0, width < LayoutMetrics.bothPanelsMinimumWidth else { return }
         guard isInspectorPresented, columnVisibility != .detailOnly else { return }
 
-        // the inspector yields: the sidebar carries the titlebar controls and the
-        // list navigation
+        // the inspector yields: the sidebar carries the list navigation
         isInspectorPresented = false
     }
 
@@ -743,7 +747,6 @@ struct ContentView: View {
         focusedPane = .detail
     }
 
-    // new lists land in the first folder, creating one if the library is empty
     private func addList() {
         let folderID = targetFolderID ?? store.addFolder()
         expandedFolderIDs.insert(folderID)

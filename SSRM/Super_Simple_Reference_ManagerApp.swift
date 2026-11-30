@@ -80,7 +80,8 @@ struct LibraryCommands: Commands {
                 actions?.toggleInspector()
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
-            .disabled(actions?.canCreateReference != true)
+            // gated on a focused window only, matching the toolbar button
+            .disabled(actions == nil)
         }
     }
 
@@ -152,6 +153,15 @@ enum ResponderCommands {
 
 // MARK: - Layout metrics
 
+// sidebar floor, derived from what the titlebar region above it has to hold: the
+// traffic lights plus the three toolbar buttons. Below this SwiftUI folds New List
+// and New Folder into an overflow menu
+enum SidebarMetrics {
+    static let minimumWidth: CGFloat = 240
+    static var idealWidth: CGFloat { minimumWidth + 24 }
+    static let maximumWidth: CGFloat = 360
+}
+
 enum LayoutMetrics {
     static let minimumWindowHeight: CGFloat = 420
     static let inspectorMinimumWidth: CGFloat = 260
@@ -180,7 +190,7 @@ enum LayoutMetrics {
     // Excluding it let tiling hand the split view a width smaller than the sum of
     // its own column minimums, which is the unsatisfiable state that crashes
     static var minimumWindowWidth: CGFloat {
-        TitlebarMetrics.sidebarMinimumWidth + detailMinimumWidth + inspectorMinimumWidth
+        SidebarMetrics.minimumWidth + detailMinimumWidth + inspectorMinimumWidth
     }
 
     static var minimumWindowSize: CGSize {
@@ -192,6 +202,6 @@ enum LayoutMetrics {
     static let comfortableDetailWidth: CGFloat = 520
 
     static var bothPanelsMinimumWidth: CGFloat {
-        TitlebarMetrics.sidebarMinimumWidth + comfortableDetailWidth + inspectorMinimumWidth
+        SidebarMetrics.minimumWidth + comfortableDetailWidth + inspectorMinimumWidth
     }
 }
