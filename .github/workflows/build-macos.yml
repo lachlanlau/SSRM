@@ -29,24 +29,48 @@ jobs:
             ASSETCATALOG_COMPILER_INCLUDE_ALL_APP_ICONS=NO \
             EXCLUDED_SOURCE_FILE_NAMES="AppIcon.icon"
 
-      - name: Package App Bundle
+      - name: Package App and Extract Patch Notes
         id: package
         run: |
-          cd build/Build/Products/Release
-          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" SSRM.app/Contents/Info.plist)
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" build/Build/Products/Release/SSRM.app/Contents/Info.plist)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          # Convert Credits.rtf to plain text and extract the section for $VERSION
+          textutil -convert txt -stdout SSRM/Credits.rtf | python3 -c '
+          import sys, os
+
+          version = os.environ["VERSION"]
+          header = f"Super Simple Patch Notes for {version}"
+          lines = [line.strip() for line in sys.stdin]
+
+          notes = []
+          capture = False
+          for line in lines:
+              if line == header:
+                  capture = True
+                  continue
+              if capture:
+                  if not line or line.startswith("Super Simple Patch Notes for ") or line.startswith("Old patch notes") or line.startswith("Contact:"):
+                      break
+                  notes.append(line)
+
+          with open("/tmp/release_notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(notes) if notes else f"Release {version}")
+          ' VERSION="$VERSION"
+
+          cd build/Build/Products/Release
           zip -r "SSRM-${VERSION}.zip" SSRM.app
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: SSRM-macOS-${{ steps.package.outputs.version }}
           path: build/Build/Products/Release/SSRM-${{ steps.package.outputs.version }}.zip
+          archive: false
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.package.outputs.version }}
-          name: Release v${{ steps.package.outputs.version }}
-          generate_release_notes: true
+          name: Super Simple Reference Manager v${{ steps.package.outputs.version }}
+          body_path: /tmp/release_notes.md
           files: build/Build/Products/Release/SSRM-${{ steps.package.outputs.version }}.zip
